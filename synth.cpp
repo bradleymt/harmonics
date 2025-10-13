@@ -3,21 +3,20 @@
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
+#include <algorithm>
 
 //constants
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
 
-Synth::Synth(uint32_t sampleRate, uint32_t bufferMs)
+Synth::Synth(uint32_t sampleRate, uint32_t bufferMs, size_t maxVoices)
 	: m_sampleRate(sampleRate),
 	m_bufferMs(bufferMs),
 	m_bytesPerSample(2), //16 bit mono uses 2 bytes/sample
 	m_hWaveOut(nullptr),
 	m_running(false),
-	m_frequencyHz(440.0), //Default 4th octave A
-	m_amplitude(0.0),
-	m_phase(0.0)
+	m_nextVoice(0)
 {
 	//Compute samples and bytes per buffer
 	m_bufferSamples = static_cast<uint32_t>((m_sampleRate * m_bufferMs) / 1000);
@@ -43,7 +42,7 @@ Synth::Synth(uint32_t sampleRate, uint32_t bufferMs)
 	m_waveHDR[1].lpData = reinterpret_cast<LPSTR>(m_buffers[1]);
 	m_waveHDR[1].dwBufferLength = m_bufferBytes;
 
-	recomputePhaseInc();
+	m_voices.resize(maxVoices);
 }
 
 Synth::~Synth()
@@ -61,15 +60,13 @@ MMRESULT Synth::open()
 		return MMSYSERR_NOERROR; //Already open
 	}
 
-	WAVEFORMATEX wfx;
-	std::memset(&wfx, 0, sizeof(WAVEFORMATEX));
+	WAVEFORMATEX wfx = {};
 	wfx.wFormatTag = WAVE_FORMAT_PCM; //PCM format
 	wfx.nChannels = 1; //For mono audio
-	wfx.nSamplesPerSec = static_cast<DWORD>(m_sampleRate);
+	wfx.nSamplesPerSec = m_sampleRate;
 	wfx.wBitsPerSample = 16; //For 16 bit audio
 	wfx.nBlockAlign = (wfx.wBitsPerSample / 8) * wfx.nChannels;
 	wfx.nAvgBytesPerSec = wfx.nSamplesPerSec * wfx.nBlockAlign;
-	wfx.cbSize = 0;
 
 	//We open the defualt waveform-audio device and pass the instance pointer from dwInstance to alllow for static callback
 	MMRESULT result = waveOutOpen(&m_hWaveOut, WAVE_MAPPER, &wfx, reinterpret_cast<DWORD_PTR>(&Synth::waveOutProc), reinterpret_cast<DWORD_PTR>(this), CALLBACK_FUNCTION);
@@ -163,25 +160,54 @@ void Synth::close()
 	}
 }
 
-void Synth::setFrequency(double freqHz)
+void Synth::noteOn(double freqHz, double amp) //Turn our note on
 {
-	m_frequencyHz.store(freqHz);
-	recomputePhaseInc();
+	std::lock_guard<std::mutex> lock(m_voiceMutex);
+	
+	auto it = std::find_if(m_voices.begin(), m_voices.end(), [](Voice& v) {return !v.active;});
+	
+	if (it != m_voices.end())
+	{
+		it->freq = freqHz;
+		it->amp = amp;
+		it->phase = 0.0;
+		it->active = true;
+		return;
+	}
+
+	Voice& v = m_voices[m_nextVoice];
+	v.freq = freqHz;
+	v.amp = amp;
+	v.phase = 0;
+	v.active = true;
+	m_nextVoice = (m_nextVoice + 1) % m_voices.size();
 }
 
-void Synth::setAmplitude(double amp)
+void Synth::noteOff(double freqHz) //Turn our note off
 {
-	if (amp < 0.0)
+	std::lock_guard<std::mutex> lock(m_voiceMutex);
+	for (auto& v : m_voices)
 	{
-		amp = 0.0;
+		if (v.active && fabs(v.freq - freqHz) < 1.0)
+		{
+			v.active = false;
+			v.amp = 0.0;
+		}
 	}
+}
 
-	if (amp > 1.0)
+void Synth::allNotesOff() //Turn all notes off
+{
+	std::lock_guard<std::mutex> lock(m_voiceMutex);
+	for (auto& v : m_voices)
 	{
-		amp = 1.0;
+		v.active = false;
 	}
+}
 
-	m_amplitude.store(amp);
+bool Synth::isRunning() const //Check if a note is active
+{
+	return m_running.load();
 }
 
 void Synth::setSampleRate(uint32_t sampleRate)
@@ -195,20 +221,6 @@ void Synth::setSampleRate(uint32_t sampleRate)
 	m_sampleRate = sampleRate;
 	m_bufferSamples = static_cast<uint32_t>((m_sampleRate * m_bufferMs) / 1000);
 	m_bufferBytes = m_bufferSamples * m_bytesPerSample;
-	recomputePhaseInc();
-}
-
-bool Synth::isRunning() const
-{
-	return m_running.load();
-}
-
-void Synth::recomputePhaseInc()
-{
-	//Phase incremment per sample for sine wave = 2*pi*f /sampleRate
-	double sampleRateLocal = static_cast<double>(m_sampleRate);
-	double freq = m_frequencyHz.load();
-	m_phaseInc = (2.0 * M_PI * freq) / sampleRateLocal;
 }
 
 void Synth::fillBuffer(WAVEHDR* hdr)
@@ -216,41 +228,43 @@ void Synth::fillBuffer(WAVEHDR* hdr)
 	//Function to fill WAVEHDR buffer with 16 bit signed PCM samples from oscillator, assuming mono w/ 16 bit samples
 
 	//# of samples to write
-	uint32_t samples = m_bufferSamples;
 	int16_t* out = reinterpret_cast<int16_t*>(hdr->lpData);
-
-	double amplitude = m_amplitude.load(); //0.0 to 1.0
-	double phase = m_phase; //local copy
-	double phaseIncLocal = m_phaseInc; //local copy
-
-	//Scale amplitude to 16 bit signed range
-	double maxVal = 32767.0 * amplitude;
+	uint32_t samples = m_bufferSamples;
 
 	for (uint32_t i = 0; i < samples; ++i)
 	{
-		double s = 2.0 * (phase / (2.0 * M_PI)) - 1.0; //Waveform definition: sawtooth
-		double scaled = s * maxVal;
-		//Set within int16 range
-		if (scaled > 32767.0)
+		double mix = 0.0;
+		std::lock_guard<std::mutex> lock(m_voiceMutex);
+
+		for (auto& v : m_voices)
 		{
-			scaled = 32767.0;
-		}
-		if (scaled < -32767.0)
-		{
-			scaled = -32767.0;
+			if (!v.active)
+			{
+				continue;
+			}
+
+			double s = 2.0 * (v.phase / (2.0 * M_PI)) - 1.0; //Sawtooth wave
+			mix += s * v.amp;
+			v.phase += (2.0 * M_PI * v.freq) / m_sampleRate;
+
+			if (v.phase >= 2.0 * M_PI)
+			{
+				v.phase -= 2.0 * M_PI;
+			}
 		}
 
-		out[i] = static_cast<int16_t>(scaled);
-
-		phase += phaseIncLocal;
-		if (phase >= 2.0 * M_PI)
+		if (mix > 1.0)
 		{
-			phase -= 2.0 * M_PI;
+			mix = 1.0;
 		}
+
+		if (mix < -1.0)
+		{
+			mix = -1.0;
+		}
+
+		out[i] = static_cast<int16_t>(mix * 32767);
 	}
-
-	//Store the updated phase back to object state
-	m_phase = phase;
 
 	//Set header fields for waveOut
 	hdr->dwBufferLength = m_bufferBytes;

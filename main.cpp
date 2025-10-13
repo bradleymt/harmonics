@@ -13,6 +13,8 @@ Add MIDI support
 #include<chrono>
 #include <conio.h>
 #include <unordered_map>
+#include <set>
+#include <cmath>
 
 double semitoneToFreq(int semitoneOffset) //Function to find frequency of note pressed
 {
@@ -28,12 +30,25 @@ int main()
 	//Map keyboard keys to integers
 	std::unordered_map<char, int> keyMap =
 	{
-		{'Z', 0},  {'S', 1}, {'X', 2}, {'D', 3}, {'C', 4}, {'V', 5}, {'G', 6}, {'B', 7}, {'H', 8}, {'N', 9}, {'J', 10}, {'M', 11}
+		{0x5A, 0}, //Z 
+		{0x53, 1}, //S
+		{0x58, 2}, //X
+		{0x44, 3}, //D 
+		{0x43, 4}, //C
+		{0x56, 5}, //V
+		{0x47, 6}, //G
+		{0x42, 7}, //B
+		{0x48, 8}, //H
+		{0x4E, 9}, //N
+		{0x4A, 10}, //J
+		{0x4D, 11} //M
 	};
+
+	std::set<int> pressedKeys;
 
 	try //Try creating and running synth
 	{
-		Synth synth(44100, 50); //44.1 kHz at 50ms buffer
+		Synth synth(44100, 50, 16); //44.1 kHz at 50ms buffer
 		MMRESULT r = synth.open();
 		if (r != MMSYSERR_NOERROR)
 		{
@@ -47,44 +62,31 @@ int main()
 			std::cerr << "Failed to start audio. MMRESULT =" << r << "\n";
 			return 1;
 		}
-		
-		int currentFreq = 0;
 
-		while (1) //Loop to check if key pressed
+
+		while (!(GetAsyncKeyState(VK_ESCAPE) & 0x8000)) //Loop to check if key pressed
 		{
-			if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) //Press escape to stop
+			for (auto&  kv : keyMap) //
 			{
-				break;
-			}
+				int vk = kv.first;
+				int semitone = kv.second;
+				bool down = GetAsyncKeyState(vk) & 0x8000;
 
-			bool keyPressed = false; //Bool for checking if a key is being pressed
-			double freq = 0.0;
-
-			for (auto& pair : keyMap) //
-			{
-				int vk = pair.first;
-
-				if (GetAsyncKeyState(vk) & 0x8000) //Change frequency of synth to whatever key is pressed
+				if (down && pressedKeys.find(vk) == pressedKeys.end()) //Change frequency of synth to whatever key is pressed
 				{
-					freq = semitoneToFreq(pair.second);
-					keyPressed = true;
-					break;
+					synth.noteOn(semitoneToFreq(semitone));
+					pressedKeys.insert(vk);
+				}
+				else if(!down && pressedKeys.find(vk) != pressedKeys.end())
+				{
+					synth.noteOff(semitoneToFreq(semitone));
+					pressedKeys.erase(vk);
 				}
 			}
 
-			if (keyPressed)
-			{
-				synth.setFrequency(freq);
-				synth.setAmplitude(0.15);
-			}
-			else
-			{
-				synth.setAmplitude(0.0);
-			}
-
-			Sleep(5); //Check every millisecond
+			Sleep(1); //Check every millisecond
 		}
-
+		synth.allNotesOff();
 		synth.stop();
 		synth.close();
 

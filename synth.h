@@ -15,6 +15,8 @@
 #include <mmsystem.h>
 #include  <cstdint>
 #include <atomic>
+#include <vector>
+#include <mutex>
 
 //Link winmm.lib to function properly
 #pragma comment(lib, "winmm.lib")
@@ -22,8 +24,15 @@
 class Synth
 {
 public:
+	struct Voice { //Struct for voice for polyphony
+		double freq = 0.0;
+		double phase = 0.0;
+		double amp = 0.0;
+		bool active = false;
+	};
+
 	//Set Sample rate at 44.1 kHz and buffer size of 50 ms
-	Synth(uint32_t sampleRate = 44100, uint32_t bufferMS = 50);
+	Synth(uint32_t sampleRate = 44100, uint32_t bufferMS = 50, size_t maxVoices = 16);
 
 	//Destruct synth to clean up resources
 	~Synth();
@@ -41,8 +50,10 @@ public:
 	void close();
 
 	//Wave oscillator controls
-	void setFrequency(double freqHz); //Set note freqeuncy
-	void setAmplitude(double amp); //Amplitude range for volume from 0.0 to 1.0
+	void noteOn(double freqHz, double amp = 0.15); //Set note freqeuncy and amplitude
+	void noteOff(double freqHz); //Stop playing note
+	void allNotesOff();
+
 	void setSampleRate(uint32_t sampleRate); //Only change sample rateif fully stopped
 
 	//Check running state of audio
@@ -61,13 +72,10 @@ private:
 	uint8_t * m_buffers[2]; //Raw Buffer mem
 
 	std::atomic<bool> m_running; //true while streaming audio
-	std::atomic<double> m_frequencyHz; //oscillator freq
-	std::atomic<double> m_amplitude; //0.0-1.0
-	double m_phase; //Oscillator phase, not for atomic, but used in callback
-	double m_phaseInc; //Phase increment per sample
+	std::vector<Voice> m_voices; //Collection of voices
+	std::mutex m_voiceMutex; //What voices are playing
 
-	//Helper function to computre phase incrmement whenever  sampleRate or frequency change
-	void recomputePhaseInc();
+	size_t m_nextVoice;
 
 	//Fill WAVEHDR buffer with PCM samples from the oscillator
 	void fillBuffer(WAVEHDR* hdr);
